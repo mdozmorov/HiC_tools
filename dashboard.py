@@ -142,14 +142,48 @@ section[data-testid="stSidebar"] > div { padding-top: 1rem; }
 """, unsafe_allow_html=True)
 
 
+# Whole-word matches only ("R" must not match every "r", nor "Java" "JavaScript").
+# "R" is case-sensitive; a trailing version, as in "Python3", is allowed.
+LANGUAGE_RE = {
+    l: re.compile(rf'(?<![\w-]){re.escape(l)}(?:\d(?:\.\d+)*)?(?![\w+#])',
+                  0 if l == "R" else re.IGNORECASE)
+    for l in LANGUAGES
+}
+
+# A tool entry is a top-level bullet that opens with a name, optionally wrapped
+# in an <a name="…"> anchor: [Name](url), **Name**, or (anchored only) Name.
+ENTRY_RE = re.compile(
+    r'^-\s+(?:<a name="(?P<id>[^"]+)">)?'
+    r'(?:\[(?P<link>[^\]]+)\]\((?P<url>[^)\s]+)\)'
+    r'|\*\*(?P<bold>[^*]+)\*\*'
+    r'|(?P<plain>[^<\[\]*]+)(?=</a>))'
+)
+
+
 def _extract_languages(text: str) -> list[str]:
-    tl = text.lower()
-    return [l for l in LANGUAGES if l.lower() in tl][:3]
+    return [l for l in LANGUAGES if LANGUAGE_RE[l].search(text)][:3]
+
+
+def _plain_text(md: str) -> str:
+    """Reduce README markdown/HTML to plain text for display in a card."""
+    md = re.sub(r'<[^>]+>', '', md)                       # HTML tags
+    md = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', md)    # links -> their label
+    md = md.replace('**', '').replace('\\~', '~')
+    return ' '.join(md.split())
 
 
 def _extract_year(text: str) -> int | None:
-    hits = re.findall(r'\b(20[0-9]{2}|199[0-9])\b', text)
-    return max(int(y) for y in hits) if hits else None
+    """Publication year of the first citation, e.g. "(2021)" or "(May 25, 2022)".
+
+    Preprints have no year in parentheses: use the last year-like number that is
+    not part of a URL. This keeps pages such as 2012–22 from being read as years.
+    """
+    text = re.sub(r'https?://\S+', '', text)
+    hits = re.findall(r'\((?:[^()]*\s)?((?:19|20)\d{2})\)', text)
+    if hits:
+        return int(hits[0])
+    hits = re.findall(r'\b((?:19|20)\d{2})\b', text)
+    return int(hits[-1]) if hits else None
 
 
 def _extract_doi(text: str) -> str:
@@ -207,28 +241,28 @@ def parse_readme(_mtime: float) -> tuple[list, dict]:
 
         i = 0
         while i < len(lines):
-            tm = re.match(r'^-\s*(?:<a name="([^"]+)">)?\[([^\]]+)\]\(([^)]+)\)',
-                          lines[i])
-            if not tm:
+            tm = ENTRY_RE.match(lines[i])
+            # Skip non-entries and pointers to an entry in another section
+            if not tm or (tm.group('url') or '').startswith('#'):
                 i += 1
                 continue
 
-            # Collect the full block for this entry
+            # Collect the full block for this entry: up to the next top-level
+            # bullet or heading, whatever that bullet starts with.
             j = i + 1
-            while j < len(lines) and not re.match(r'^-\s*(?:<a name=|)\[', lines[j]):
+            while j < len(lines) and not re.match(r'^(?:-\s|#)', lines[j]):
                 j += 1
             block = "\n".join(lines[i:j])
 
-            tool_id  = tm.group(1) or ""
-            tool_name = tm.group(2)
-            tool_url  = tm.group(3)
+            tool_id   = tm.group('id') or ""
+            tool_name = (tm.group('link') or tm.group('bold')
+                         or tm.group('plain')).strip()
+            tool_url  = tm.group('url') or ""
 
-            # Description: text on the opening line, cleaned of HTML and
-            # the trailing <details> block and any leading separator dash.
-            desc = lines[i][tm.end():]
-            desc = re.sub(r'<details>.*', '', desc, flags=re.DOTALL)
-            desc = re.sub(r'<[^>]+>', '', desc)               # strip stray HTML
-            desc = re.sub(r'^\s*-\s*', '', desc).strip()      # strip leading "-"
+            # Description: everything before the citation, as plain text,
+            # without the leading separator dash.
+            desc = _plain_text(block[tm.end():].split('<details>')[0])
+            desc = re.sub(r'^[-,\s]+', '', desc)
 
             # Citation: full contents of <details>…</details>, minus <summary>
             citation = ""
@@ -238,8 +272,6 @@ def parse_readme(_mtime: float) -> tuple[list, dict]:
                                flags=re.DOTALL)
                 inner = re.sub(r'<[^>]+>', '', inner)
                 citation = ' '.join(inner.split()).strip()
-                if len(citation) > 600:
-                    citation = citation[:600] + "…"
 
             # GitHub URL
             github_url = ""
@@ -254,12 +286,12 @@ def parse_readme(_mtime: float) -> tuple[list, dict]:
                 'name':       tool_name,
                 'url':        tool_url,
                 'github_url': github_url,
-                'doi':        _extract_doi(block),
+                'doi':        _extract_doi(citation or tool_url),
                 'category':   current_category,
                 'description': desc,
-                'citation':   citation,
-                'year':       _extract_year(block),
-                'languages':  _extract_languages(block),
+                'citation':   citation[:600] + ("…" if len(citation) > 600 else ""),
+                'year':       _extract_year(citation),
+                'languages':  _extract_languages(desc),
                 'id':         tool_id,
             }
             tools.append(entry)
@@ -413,15 +445,17 @@ def main():
         df = pd.DataFrame([{
             "Name":        t['name'],
             "Category":    t['category'],
-            "Year":        t['year'] or "",
+            "Year":        t['year'],
             "Languages":   ", ".join(t['languages']),
             "Description": t['description'],
             "Link":        t['url'],
             "GitHub":      t['github_url'],
         } for t in filtered])
+        df["Year"] = df["Year"].astype("Int64")   # integers with gaps, not text
         st.dataframe(
             df,
             column_config={
+                "Year":   st.column_config.NumberColumn("Year", format="%d"),
                 "Link":   st.column_config.LinkColumn("Link"),
                 "GitHub": st.column_config.LinkColumn("GitHub"),
             },
